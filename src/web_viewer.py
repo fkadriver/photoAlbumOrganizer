@@ -470,7 +470,7 @@ function showDetail(g) {
     'exif_focalLength': 'Focal', 'exif_lensModel': 'Lens',
     'exif_exifImageWidth': 'Width', 'exif_exifImageHeight': 'Height',
     'exif_fileSizeInByte': 'Size (bytes)', 'filesize': 'File Size',
-    'dimensions': 'Dimensions',
+    'dimensions': 'Dimensions', 'shake_score': 'Shake (lower = steadier)',
   };
 
   const _lbPhotosData = g.photos.map(p => ({assetId: p.asset_id, filename: p.filename || p.id}));

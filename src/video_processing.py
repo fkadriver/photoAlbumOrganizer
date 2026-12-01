@@ -376,6 +376,181 @@ def are_videos_similar(
     return distance <= threshold
 
 
+def resolve_local_video_path(photo) -> Optional[Path]:
+    """Return a local, existing file path for a video Photo, or None.
+
+    OpenCV needs a real file, so this checks (in order) the source's cache,
+    the original filepath, and a local_path recorded in metadata. Remote-only
+    videos (e.g. Immich assets that were never downloaded) return None.
+    """
+    candidates = []
+    if getattr(photo, 'cached_path', None):
+        candidates.append(Path(photo.cached_path))
+    metadata = getattr(photo, 'metadata', None) or {}
+    for key in ('filepath', 'local_path'):
+        if metadata.get(key):
+            candidates.append(Path(metadata[key]))
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
+# --- Camera shake scoring -------------------------------------------------
+#
+# Shake is high-frequency camera jitter, which is different from motion. A
+# smooth pan moves the frame by a steady amount each frame, while handheld
+# shake changes direction from one frame to the next. So the score is the
+# frame-to-frame *change* in global camera motion (its acceleration), not the
+# motion itself:
+#
+#   1. Read a few short runs of consecutive frames spread across the clip
+#      (seeking once per run keeps it cheap on long or 4K clips).
+#   2. Per consecutive frame pair, estimate global motion (dx, dy, rotation)
+#      by tracking corner features with Lucas-Kanade optical flow and fitting
+#      a RANSAC similarity transform, so moving subjects are mostly ignored.
+#   3. Take the difference between successive motions. Rotation is
+#      converted to pixel displacement at half the frame diagonal.
+#   4. Average with the largest 10% trimmed, so a scene cut or a bad fit
+#      can't dominate, and normalize to per-mille of the frame diagonal so
+#      clips of different resolutions compare directly.
+#
+# The score is per frame, so a 60 fps clip of the same shake scores lower
+# than a 30 fps one. Similar clips in one group usually come from the same
+# device, which is the comparison this is meant for.
+
+SHAKE_ANALYSIS_WIDTH = 320   # downscale before analysis; normalized away
+SHAKE_RUNS = 6               # runs of consecutive frames sampled per clip
+SHAKE_RUN_LENGTH = 12        # frames per run
+
+
+def _global_motion(prev_gray: np.ndarray, gray: np.ndarray) -> Optional[Tuple[float, float, float]]:
+    """Estimate camera motion (dx, dy, rotation radians) between two frames."""
+    pts = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.01,
+                                  minDistance=8, blockSize=7)
+    if pts is None or len(pts) < 8:
+        return None
+    nxt, status, _ = cv2.calcOpticalFlowPyrLK(prev_gray, gray, pts, None)
+    if nxt is None or status is None:
+        return None
+    good = status.ravel() == 1
+    if int(good.sum()) < 8:
+        return None
+    matrix, _ = cv2.estimateAffinePartial2D(pts[good], nxt[good], method=cv2.RANSAC)
+    if matrix is None:
+        return None
+    dx, dy = float(matrix[0, 2]), float(matrix[1, 2])
+    da = float(np.arctan2(matrix[1, 0], matrix[0, 0]))
+    return dx, dy, da
+
+
+def compute_shake_score(
+    video_path: Path,
+    runs: int = SHAKE_RUNS,
+    run_length: int = SHAKE_RUN_LENGTH,
+    analysis_width: int = SHAKE_ANALYSIS_WIDTH,
+) -> Optional[float]:
+    """Score camera shake in a video (lower = steadier).
+
+    Returns per-mille of the frame diagonal per frame: a tripod shot is near 0,
+    a smooth pan stays low, handheld walking footage is typically several
+    times higher. Returns None if the clip can't be read or has too little
+    texture to track.
+    """
+    try:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return None
+        try:
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if frame_count < 3:
+                return None
+            run_length = max(3, min(run_length, frame_count))
+            starts = sorted(set(
+                int(s) for s in np.linspace(0, frame_count - run_length, max(1, runs))
+            ))
+
+            jitter: List[float] = []
+            diag = None
+            for start in starts:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+                prev_gray = None
+                prev_motion = None
+                for _ in range(run_length):
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+                    h, w = frame.shape[:2]
+                    if w > analysis_width:
+                        scale = analysis_width / w
+                        frame = cv2.resize(frame, (analysis_width, max(1, round(h * scale))),
+                                           interpolation=cv2.INTER_AREA)
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    if diag is None:
+                        diag = float(np.hypot(*gray.shape[:2]))
+                    if prev_gray is not None:
+                        motion = _global_motion(prev_gray, gray)
+                        if motion is not None and prev_motion is not None:
+                            ddx = motion[0] - prev_motion[0]
+                            ddy = motion[1] - prev_motion[1]
+                            dda = motion[2] - prev_motion[2]
+                            jitter.append(float(np.hypot(ddx, ddy)) + abs(dda) * diag / 2)
+                        # A failed estimate breaks the chain rather than
+                        # bridging two non-adjacent frames.
+                        prev_motion = motion
+                    prev_gray = gray
+        finally:
+            cap.release()
+
+        if len(jitter) < 2 or not diag:
+            return None
+        values = np.sort(np.asarray(jitter))
+        keep = max(1, int(np.ceil(len(values) * 0.9)))
+        return round(float(values[:keep].mean()) / diag * 1000.0, 3)
+
+    except Exception as e:
+        logging.error(f"Error computing shake score for {video_path}: {e}")
+        return None
+
+
+def find_best_video(group, path_resolver=resolve_local_video_path,
+                    rel_tolerance: float = 0.10, abs_tolerance: float = 0.1):
+    """Pick the steadiest clip in a group of similar videos.
+
+    Each photo_data dict gets a 'shake_score' key (None if it couldn't be
+    scored). Clips within rel_tolerance (or abs_tolerance, for near-tripod
+    scores) of the steadiest count as tied, and ties go to the higher
+    resolution, then the longer duration. If no clip can be scored, the
+    highest-resolution/longest one wins, and group[0] if nothing is readable.
+
+    Returns:
+        The best photo_data dict from the group
+    """
+    scored = []
+    for pd in group:
+        path = path_resolver(pd['photo'])
+        info = get_video_info(path) if path else None
+        shake = compute_shake_score(path) if path else None
+        pd['shake_score'] = shake
+        scored.append((pd, shake, info))
+
+    def size_key(entry):
+        info = entry[2]
+        if info is None:
+            return (0, 0.0)
+        return (info.width * info.height, info.duration)
+
+    candidates = [s for s in scored if s[1] is not None]
+    if not candidates:
+        readable = [s for s in scored if s[2] is not None]
+        return max(readable, key=size_key)[0] if readable else group[0]
+
+    steadiest = min(c[1] for c in candidates)
+    cutoff = max(steadiest * (1 + rel_tolerance), steadiest + abs_tolerance)
+    tied = [c for c in candidates if c[1] <= cutoff]
+    return max(tied, key=size_key)[0]
+
+
 def extract_video_thumbnail(
     video_path: Path,
     output_path: Optional[Path] = None,

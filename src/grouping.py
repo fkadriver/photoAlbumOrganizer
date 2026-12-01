@@ -8,7 +8,6 @@ import os
 import time
 from datetime import timedelta
 from io import BytesIO
-from pathlib import Path
 from typing import List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image
@@ -112,15 +111,9 @@ def compute_video_hash(photo: Photo, photo_source: PhotoSource,
 
     try:
         # Get video path (must be local file for OpenCV)
-        video_path = None
-        if photo.cached_path and photo.cached_path.exists():
-            video_path = photo.cached_path
-        elif photo.metadata.get('filepath'):
-            video_path = Path(photo.metadata['filepath'])
-        elif photo.metadata.get('local_path'):
-            video_path = Path(photo.metadata['local_path'])
+        video_path = vp.resolve_local_video_path(photo)
 
-        if not video_path or not video_path.exists():
+        if not video_path:
             # For remote videos, we'd need to download first
             # For now, skip remote videos without local cache
             filename = photo.metadata.get('filename', photo.id)

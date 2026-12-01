@@ -988,8 +988,22 @@ class PhotoOrganizer:
             logging.info(msg)
 
             # Find best photo (falls back to ML quality scoring when no
-            # face is detected in any photo in the group)
-            if self.immich_use_server_faces:
+            # face is detected in any photo in the group). Video groups
+            # pick the steadiest clip instead: face/ML scoring reads image
+            # bytes and can't score a video.
+            is_video_group = self.media_type == 'video'
+            if is_video_group:
+                import video_processing
+                best_photo_data = video_processing.find_best_video(group)
+                _scores = [pd['shake_score'] for pd in group if pd.get('shake_score') is not None]
+                _best_shake = best_photo_data.get('shake_score')
+                if _best_shake is not None:
+                    print(f"  Steadiest clip: "
+                          f"{best_photo_data['photo'].metadata.get('filename', best_photo_data['photo'].id)} "
+                          f"(shake {_best_shake:.2f}; group {min(_scores):.2f}-{max(_scores):.2f})")
+                else:
+                    print("  No clip could be scored for shake; kept highest resolution")
+            elif self.immich_use_server_faces:
                 best_photo_data = find_best_photo_immich_faces(
                     group, self.photo_source, quality_scorer=self.ml_quality_scorer)
             else:
@@ -1016,10 +1030,11 @@ class PhotoOrganizer:
             )
 
             # Determine which modifications apply to this group
+            # (HDR and face swap are image-only.)
             modifications = []
-            if should_merge_hdr(group, self.enable_hdr):
+            if not is_video_group and should_merge_hdr(group, self.enable_hdr):
                 modifications.append("hdr-merged")
-            if self.enable_face_swap and image_processing.FACE_DETECTION_ENABLED:
+            if not is_video_group and self.enable_face_swap and image_processing.FACE_DETECTION_ENABLED:
                 modifications.append("face-swapped")
 
             # Structured tagging (for Immich with tag API)
@@ -1137,7 +1152,7 @@ class PhotoOrganizer:
                 else:
                     best_dst.write_bytes(data)
 
-                if should_merge_hdr(group, self.enable_hdr):
+                if not is_video_group and should_merge_hdr(group, self.enable_hdr):
                     hdr_image = merge_exposures_hdr(group, self.photo_source, self.hdr_gamma)
                     if hdr_image is not None:
                         hdr_dst = group_dir / "hdr_merged.jpg"
@@ -1145,7 +1160,7 @@ class PhotoOrganizer:
                         print(f"  HDR: Saved merged image: {hdr_dst.name}")
                         hdr_applied = True
 
-                if self.enable_face_swap and image_processing.FACE_DETECTION_ENABLED:
+                if not is_video_group and self.enable_face_swap and image_processing.FACE_DETECTION_ENABLED:
                     face_swapped = create_face_swapped_image(group, best_dst, self.enable_face_swap)
                     if face_swapped is not None:
                         swap_dst = group_dir / "face_swapped.jpg"
@@ -1214,6 +1229,8 @@ class PhotoOrganizer:
                     "is_best": p.id == best_photo.id,
                     "hash": str(pd.get('hash')) if pd.get('hash') else None,
                 }
+                if pd.get('shake_score') is not None:
+                    photo_entry["shake_score"] = f"{pd['shake_score']:.2f}"
                 # Include all exif_* keys and select other metadata
                 meta = pd.get('metadata', {})
                 for key, value in meta.items():
