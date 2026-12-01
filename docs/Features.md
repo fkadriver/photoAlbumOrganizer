@@ -105,6 +105,14 @@ Dedicated video processing mode that groups similar videos together using key fr
 **Options:**
 - `--video-max-frames N`: Maximum key frames to extract per video (default: 10)
 
+### Steadiest-Clip Selection
+
+In each video group, the clip with the least camera shake becomes the best clip, the video counterpart of face-quality scoring for photos. Its file is copied to `best_<name>`, and it's the one used for favorites, archive-non-best and resolve-duplicates.
+
+- **Shake score** (`shake_score` in the report, "Shake" column in the viewer): measures how much the camera motion changes from frame to frame. Steady motion such as a smooth pan or a tripod shot scores near 0; handheld jitter scores high. It is computed from 6 short runs of consecutive frames using OpenCV optical flow, downscaled to 320 px wide (about 0.6 s for a 30 s 1080p clip). It's normalized to the frame diagonal, so clips of different resolutions compare directly. It is per frame, so compare clips of similar frame rate, as clips in one group usually are.
+- **Ties** (within 10%, or 0.1 absolute for near-tripod clips) go to the higher resolution, then the longer clip.
+- **Unscorable clips** (unreadable, or too little texture to track) get no score. If no clip in a group can be scored, the highest-resolution clip wins.
+
 ---
 
 ## HEIC Support
